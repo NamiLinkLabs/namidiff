@@ -1,0 +1,105 @@
+"""Oracle rows and values longer than the 4000-byte VARCHAR2 limit (MAX_STRING_SIZE=STANDARD).
+
+Each test builds the same table in Oracle and PostgreSQL and diffs them with HASHDIFF, using a small
+bisection threshold so that segments are checksummed before their rows are downloaded.
+"""
+
+import unittest
+
+from namidiff import databases as db
+from namidiff.hashdiff_tables import HashDiffer
+from namidiff.query_utils import drop_table
+from namidiff.sqeleton.queries import commit, table
+from namidiff.table_segment import TableSegment
+
+from .common import CONN_STRINGS, get_conn, random_table_suffix
+
+N_ROWS = 10
+
+
+def _needs(*dbs):
+    missing = [d.__name__ for d in dbs if d not in CONN_STRINGS]
+    return unittest.skipIf(missing, f"Connection not configured: {', '.join(missing)}")
+
+
+@_needs(db.Oracle, db.PostgreSQL)
+class TestOracleLongValues(unittest.TestCase):
+    def setUp(self):
+        self.ora = get_conn(db.Oracle)
+        self.pg = get_conn(db.PostgreSQL)
+        self.name = f"long{random_table_suffix()}"
+        self.ora_path = self.ora.parse_table_name(self.name)
+        self.pg_path = self.pg.parse_table_name(self.name)
+        self.differ = HashDiffer(bisection_factor=2, bisection_threshold=3)
+
+    def tearDown(self):
+        drop_table(self.ora, self.ora_path)
+        drop_table(self.pg, self.pg_path)
+
+    def _create(self, columns, ora_type, pg_type, rows_ora, rows_pg):
+        cols = ["id"] + list(columns)
+        ora_cols = ", ".join(f'"{c}" {ora_type}' for c in columns)
+        pg_cols = ", ".join(f'"{c}" {pg_type}' for c in columns)
+        self.ora.query(f'create table "{self.name}" ("id" int primary key, {ora_cols})')
+        self.pg.query(f'create table "{self.name}" ("id" int primary key, {pg_cols})')
+        self.ora.query([table(self.ora_path).insert_rows(rows_ora, columns=cols), commit])
+        self.pg.query([table(self.pg_path).insert_rows(rows_pg, columns=cols), commit])
+        return (
+            TableSegment(self.ora, self.ora_path, ("id",), extra_columns=tuple(columns)),
+            TableSegment(self.pg, self.pg_path, ("id",), extra_columns=tuple(columns)),
+        )
+
+    def _diff(self, t1, t2):
+        return sorted(self.differ.diff_tables(t1, t2), key=lambda r: (r[1][0], r[0]))
+
+    def _assert_one_row_differs(self, diff, row_id, expected_ora, expected_pg):
+        self.assertEqual([(s, r[0]) for s, r in diff], [("+", str(row_id)), ("-", str(row_id))])
+        by_sign = {s: r[1:] for s, r in diff}
+        # Values come back whole, not truncated
+        self.assertEqual(by_sign["-"], tuple(expected_ora))
+        self.assertEqual(by_sign["+"], tuple(expected_pg))
+
+    def test_wide_row(self):
+        "Row over 4000 bytes (5 x 1000 chars): ORA-01489 in the checksum"
+        cols = [f"c{i}" for i in range(5)]
+        rows = [(i, *[f"{chr(97 + c)}{i}".ljust(1000, "x") for c in range(5)]) for i in range(N_ROWS)]
+        changed = rows[4][:3] + ("changed".ljust(1000, "x"),) + rows[4][4:]
+        t1, t2 = self._create(cols, "varchar2(1000)", "varchar(1000)", rows, rows[:4] + [changed] + rows[5:])
+
+        self._assert_one_row_differs(self._diff(t1, t2), 4, rows[4][1:], changed[1:])
+
+    def test_long_varchar_identical(self):
+        "Values over 1024 chars must not be truncated: identical rows are not a difference"
+        rows = [(i, f"row {i} " + "lorem ipsum " * 300) for i in range(N_ROWS)]  # ~3600 chars
+        changed = (4, rows[4][1] + "!")
+        t1, t2 = self._create(["body"], "varchar2(4000)", "varchar(4000)", rows, rows[:4] + [changed] + rows[5:])
+
+        self._assert_one_row_differs(self._diff(t1, t2), 4, rows[4][1:], changed[1:])
+
+    def test_multibyte(self):
+        "4000 is bytes, not chars: 2000 x 'é' fills a VARCHAR2(4000 BYTE)"
+        rows = [(i, f"{i}" + "é" * 1990) for i in range(N_ROWS)]
+        changed = (4, rows[4][1][:-1] + "e")
+        t1, t2 = self._create(["body"], "varchar2(4000 byte)", "varchar(4000)", rows, rows[:4] + [changed] + rows[5:])
+
+        self._assert_one_row_differs(self._diff(t1, t2), 4, rows[4][1:], changed[1:])
+
+    def test_clob(self):
+        "CLOB values over 4000 chars: ORA-22835 when fetching rows (and checksumming)"
+        rows = [(i, f"row {i} " + "lorem ipsum " * (360 if i % 2 else 3000)) for i in range(N_ROWS)]  # 4.3k / 36k chars
+        changed = (5, rows[5][1] + "!")
+        t1, t2 = self._create(["body"], "clob", "text", rows, rows[:5] + [changed] + rows[6:])
+
+        self._assert_one_row_differs(self._diff(t1, t2), 5, rows[5][1:], changed[1:])
+
+    def test_checksum_matches_postgres(self):
+        "The Oracle checksum of long rows equals the PostgreSQL one (same string, same MD5)"
+        cols = ["c0", "c1"]
+        rows = [(i, "é" * 1500 + str(i), "lorem ipsum " * 200) for i in range(N_ROWS)]
+        t1, t2 = self._create(cols, "varchar2(4000)", "varchar(4000)", rows, rows)
+        t1, t2 = t1.with_schema(), t2.with_schema()
+
+        for mode in ("plain", "md5"):
+            with self.subTest(mode=mode):
+                a, b = (t1, t2) if mode == "plain" else (t1.with_md5_text_columns(), t2.with_md5_text_columns())
+                self.assertEqual(a.count_and_checksum(), b.count_and_checksum())
