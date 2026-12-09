@@ -17,6 +17,9 @@ DbTime = datetime
 
 class ColType:
     supported = True
+    # False if the database can't hash the value in SQL (e.g. Oracle CLOBs): segments with such a column
+    # are checksummed in Python (TableSegment.count_and_checksum).
+    checksum_in_db = True
 
 
 @dataclass

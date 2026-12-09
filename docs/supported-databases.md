@@ -175,6 +175,15 @@ Thick mode is process-wide. It is enabled when the first Oracle connection that 
 
 Python API users can also call `oracledb.init_oracle_client(lib_dir=...)` themselves before connecting.
 
+### Oracle: long rows and CLOBs
+
+With `MAX_STRING_SIZE=STANDARD` (the default), a string expression in Oracle SQL is at most 4000 bytes, and `STANDARD_HASH` does not accept LOBs. namidiff handles both without extra grants:
+
+- **Rows over 4000 bytes** (many or wide `VARCHAR2` columns): the checksum fails with ORA-01489, and namidiff retries with each non-key column MD5-hashed separately, on both databases. If a row is still too long (a few hundred columns), that segment is checksummed in Python.
+- **`CLOB` and `NCLOB` columns**: segments that include one are always checksummed in Python, from the full values. This downloads the rows of each checksummed segment from Oracle, so diffing a large table with a CLOB column is slower than diffing one without, and moves more data. Exclude the column (leave it out of `--columns`) if you don't need to compare it.
+
+The checksum is the same as the other database computes in SQL: the MD5 of the same UTF-8 string. `BLOB`, `LONG` and `RAW` columns are not supported.
+
 #### Looking for a database not on the list?
 If a database is not on the list, we'd still love to support it. [Please open an issue](https://github.com/NamiLinkLabs/namidiff/issues) to discuss it, or vote on existing requests to push them up our todo list.
 

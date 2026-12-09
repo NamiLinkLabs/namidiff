@@ -6,7 +6,6 @@ at the dialect level.
 import unittest
 
 from namidiff.sqeleton.abcs.database_types import Text, StringType
-from namidiff.sqeleton.abcs.mixins import AbstractMixin_NormalizeValue
 from namidiff.databases.postgresql import PostgresqlDialect
 from namidiff.databases.mysql import Dialect as MySQLDialect
 from namidiff.databases.snowflake import Dialect as SnowflakeDialect
@@ -32,9 +31,10 @@ class TestEmptyStringAsNullSQL(unittest.TestCase):
             self.assertIn("''", sql)
 
     def test_flag_on_oracle_noop(self):
-        "Oracle stores '' as NULL at storage time, so it doesn't override normalize_text()."
+        "Oracle stores '' as NULL at storage time, so the flag doesn't change its normalize_text()."
         dialect = OracleDialect()
-        self.assertIs(type(dialect).normalize_text, AbstractMixin_NormalizeValue.normalize_text)
+        dialect.empty_string_as_null = True
+        self.assertNotIn("NULLIF", _normalize(dialect, "mycol"))
 
 
 if __name__ == "__main__":

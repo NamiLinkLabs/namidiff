@@ -92,14 +92,39 @@ class TestOracleLongValues(unittest.TestCase):
 
         self._assert_one_row_differs(self._diff(t1, t2), 5, rows[5][1:], changed[1:])
 
-    def test_checksum_matches_postgres(self):
-        "The Oracle checksum of long rows equals the PostgreSQL one (same string, same MD5)"
-        cols = ["c0", "c1"]
-        rows = [(i, "é" * 1500 + str(i), "lorem ipsum " * 200) for i in range(N_ROWS)]
-        t1, t2 = self._create(cols, "varchar2(4000)", "varchar(4000)", rows, rows)
+    def _assert_checksums_match(self, t1, t2, modes=("plain", "md5")):
         t1, t2 = t1.with_schema(), t2.with_schema()
-
-        for mode in ("plain", "md5"):
+        for mode in modes:
             with self.subTest(mode=mode):
                 a, b = (t1, t2) if mode == "plain" else (t1.with_md5_text_columns(), t2.with_md5_text_columns())
                 self.assertEqual(a.count_and_checksum(), b.count_and_checksum())
+
+    def test_checksum_matches_postgres(self):
+        "The Oracle checksum of long values equals the PostgreSQL one (same string, same MD5)"
+        # Under 4000 bytes per row (3000 bytes of 'é'), so that the plain checksum also runs in SQL
+        rows = [(i, "é" * 1500 + str(i), "lorem ipsum " * 70) for i in range(N_ROWS)]
+        t1, t2 = self._create(["c0", "c1"], "varchar2(4000)", "varchar(4000)", rows, rows)
+        self._assert_checksums_match(t1, t2)
+
+    def test_wide_row_checksum_matches_postgres(self):
+        "Rows over 4000 bytes: the MD5-mode checksum (HashDiffer's retry) equals the PostgreSQL one"
+        cols = [f"c{i}" for i in range(5)]
+        rows = [(i, *["é" * 499 + str(i) for _ in cols]) for i in range(N_ROWS)]  # 5 x 1000 bytes
+        t1, t2 = self._create(cols, "varchar2(1000)", "varchar(1000)", rows, rows)
+        self._assert_checksums_match(t1, t2, modes=("md5",))
+
+    def test_clob_checksum_matches_postgres(self):
+        "CLOBs are checksummed in Python, with the same result as PostgreSQL computes in SQL"
+        rows = [(i, "é" * 2500 + "lorem ipsum " * 400 * i, None if i == 3 else "x") for i in range(N_ROWS)]
+        t1, t2 = self._create(["c0", "c1"], "clob", "text", rows, rows)
+        self._assert_checksums_match(t1, t2)
+
+    def test_too_many_columns_for_md5_mode(self):
+        "Even MD5-hashed, 250 columns are over 4000 bytes: that segment is checksummed in Python"
+        cols = [f"c{i}" for i in range(250)]
+        rows = [(i, *[f"value {c} {i}" for c in range(250)]) for i in range(N_ROWS)]
+        t1, t2 = self._create(cols, "varchar2(30)", "varchar(30)", rows, rows)
+
+        with self.assertLogs("table_segment", "WARNING") as logs:
+            self._assert_checksums_match(t1, t2, modes=("md5",))
+        self.assertIn("Checksumming in Python", logs.output[0])

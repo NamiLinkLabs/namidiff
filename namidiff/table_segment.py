@@ -1,3 +1,5 @@
+import hashlib
+import re
 import time
 from typing import List, Tuple
 import logging
@@ -8,7 +10,8 @@ from runtype import dataclass
 from .utils import safezip, Vector
 from namidiff.sqeleton.utils import ArithString, split_space
 from namidiff.sqeleton.databases import Database, DbPath, DbKey, DbTime
-from namidiff.sqeleton.abcs.database_types import String_UUID, Text
+from namidiff.sqeleton.databases.base import CHECKSUM_HEXDIGITS
+from namidiff.sqeleton.abcs.database_types import String_UUID
 from namidiff.sqeleton.schema import Schema, create_schema
 from namidiff.sqeleton.queries import Count, Checksum, SKIP, table, this, Expr, min_, max_, Code
 from namidiff.sqeleton.queries.extras import ApplyFuncAndNormalizeAsString, NormalizeAsString, Md5AsString, CollatedKey
@@ -16,6 +19,23 @@ from namidiff.sqeleton.queries.extras import ApplyFuncAndNormalizeAsString, Norm
 logger = logging.getLogger("table_segment")
 
 RECOMMENDED_CHECKSUM_DURATION = 20
+
+# Patterns for concatenation-too-long errors from various databases
+_CONCAT_TOO_LONG_PATTERNS = [
+    re.compile(r"ORA-01489", re.IGNORECASE),  # Oracle: result of string concatenation is too long
+    re.compile(r"too long and would be truncated", re.IGNORECASE),  # Snowflake
+]
+
+
+def _is_concat_too_long_error(e: Exception) -> bool:
+    """Check if the exception is a concatenation-too-long error from the database."""
+    msg = str(e)
+    return any(p.search(msg) for p in _CONCAT_TOO_LONG_PATTERNS)
+
+
+def _md5_as_int(s: str) -> int:
+    "Python version of the dialects' md5_as_int(): the last CHECKSUM_HEXDIGITS hex digits of the MD5 of the UTF-8 text"
+    return int(hashlib.md5(s.encode("utf-8")).hexdigest()[-CHECKSUM_HEXDIGITS:], 16)
 
 
 class EmptyTable(ValueError):
@@ -258,16 +278,17 @@ class TableSegment:
 
     @property
     def _relevant_columns_repr(self) -> List[Expr]:
-        if self._md5_text_columns and self._schema:
+        if self._md5_text_columns:
+            # Hash every non-key column, whatever its type, so that both sides hash the same columns
+            # even when their types were refined differently (e.g. Text on one side, String_VaryingAlphanum on the other).
             return [
-                Md5AsString(this[c]) if isinstance(self._schema.get(c), Text)
-                else NormalizeAsString(this[c])
+                NormalizeAsString(this[c]) if c in self.key_columns else Md5AsString(NormalizeAsString(this[c]))
                 for c in self.relevant_columns
             ]
         return [NormalizeAsString(this[c]) for c in self.relevant_columns]
 
     def with_md5_text_columns(self) -> "TableSegment":
-        """Return a copy of this segment that MD5-hashes Text columns to avoid concatenation length errors."""
+        """Return a copy of this segment that MD5-hashes its non-key columns to avoid concatenation length errors."""
         return self.new(_md5_text_columns=True)
 
     def count(self) -> int:
@@ -277,8 +298,22 @@ class TableSegment:
     def count_and_checksum(self) -> Tuple[int, int]:
         """Count and checksum the rows in the segment, in one pass."""
         start = time.monotonic()
-        q = self.make_select().select(Count(), Checksum(self._relevant_columns_repr))
-        count, checksum = self.database.query(q, tuple)
+        if self._schema and not all(self._schema[c].checksum_in_db for c in self.relevant_columns):
+            count, checksum = self._count_and_checksum_in_python()
+        else:
+            q = self.make_select().select(Count(), Checksum(self._relevant_columns_repr))
+            try:
+                count, checksum = self.database.query(q, tuple)
+            except Exception as e:
+                # Without MD5 mode, let HashDiffer retry both sides in MD5 mode, which is much shorter
+                if not (self._md5_text_columns and _is_concat_too_long_error(e)):
+                    raise
+                logger.warning(
+                    "[%s] Row too long to checksum in the database even with MD5-hashed columns. "
+                    "Checksumming in Python, which downloads the segment.",
+                    self.database.name,
+                )
+                count, checksum = self._count_and_checksum_in_python()
         duration = time.monotonic() - start
         if duration > RECOMMENDED_CHECKSUM_DURATION:
             logger.warning(
@@ -290,6 +325,30 @@ class TableSegment:
         if count:
             assert checksum, (count, checksum)
         return count or 0, int(checksum) if count else None
+
+    def _count_and_checksum_in_python(self) -> Tuple[int, int]:
+        """Same result as the Checksum() query, computed in Python from the normalized values.
+
+        Used when the database can't hash the row in SQL (e.g. Oracle CLOBs, or rows over 4000 bytes).
+        """
+        exprs = self._relevant_columns_repr
+        hashed = [isinstance(e, Md5AsString) for e in exprs]
+        values = [e.expr if h else e for e, h in zip(exprs, hashed)]
+        rows = self.database.query(self.make_select().select(*values), list)
+
+        def item(value, md5):
+            # Like Concat (coalesce) and Md5AsString (to_string(md5_as_int(coalesce(...))))
+            s = "<null>" if value is None else value
+            return str(_md5_as_int(s)) if md5 else s
+
+        checksum = 0
+        for row in rows:
+            if len(row) == 1:
+                (s,) = row  # Checksum() of a single key column: no coalesce, no separator
+            else:
+                s = "|".join(item(v, h) for v, h in zip(row, hashed))
+            checksum += _md5_as_int(s)
+        return len(rows), checksum if rows else None
 
     def query_key_range(self) -> Tuple[tuple, tuple]:
         """Query database for minimum and maximum key. This is used for setting the initial bounds."""

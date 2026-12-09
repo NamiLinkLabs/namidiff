@@ -14,6 +14,7 @@ from ..abcs.database_types import (
     Timestamp,
     TimestampTZ,
     FractionalType,
+    StringType,
 )
 from ..queries.ast_classes import ForeignKey
 from ..abcs.mixins import AbstractMixin_MD5, AbstractMixin_NormalizeValue, AbstractMixin_Schema
@@ -57,6 +58,22 @@ def init_thick_mode(oracledb, lib_dir: Optional[str] = None):
         ) from e
 
 
+class Clob(StringType):
+    """CLOB/NCLOB. Values can be longer than the 4000-byte VARCHAR2 limit of SQL expressions, and STANDARD_HASH
+    rejects LOBs, so they are fetched whole (see Oracle.create_connection) and checksummed in Python."""
+
+    checksum_in_db = False
+
+
+def _fetch_lobs_as_str(cursor, metadata):
+    "python-oracledb output type handler: return CLOB/NCLOB values as str instead of LOB locators"
+    oracledb = import_oracle()
+    if metadata.type_code is oracledb.DB_TYPE_CLOB:
+        return cursor.var(oracledb.DB_TYPE_LONG, arraysize=cursor.arraysize)
+    if metadata.type_code is oracledb.DB_TYPE_NCLOB:
+        return cursor.var(oracledb.DB_TYPE_LONG_NVARCHAR, arraysize=cursor.arraysize)
+
+
 class Mixin_MD5(AbstractMixin_MD5):
     def md5_as_int(self, s: str) -> str:
         # standard_hash is faster than DBMS_CRYPTO.Hash
@@ -65,6 +82,11 @@ class Mixin_MD5(AbstractMixin_MD5):
 
 
 class Mixin_NormalizeValue(AbstractMixin_NormalizeValue):
+    def normalize_text(self, value: str, coltype: StringType) -> str:
+        if isinstance(coltype, Clob):
+            return value  # to_string() would fail (ORA-22835) or truncate over 4000 bytes
+        return self.to_string(value)
+
     def normalize_uuid(self, value: str, coltype: ColType_UUID) -> str:
         # Cast is necessary for correct MD5 (trimming not enough)
         return f"CAST(TRIM({value}) AS VARCHAR(36))"
@@ -117,6 +139,8 @@ class Dialect(BaseDialect, Mixin_Schema, Mixin_OptimizerHints):
         "NCHAR": Text,
         "NVARCHAR2": Text,
         "VARCHAR2": Text,
+        "CLOB": Clob,
+        "NCLOB": Clob,
         "DATE": Timestamp,
     }
     ROUNDS_ON_PREC_LOSS = True
@@ -127,7 +151,8 @@ class Dialect(BaseDialect, Mixin_Schema, Mixin_OptimizerHints):
         return f'"{s}"'
 
     def to_string(self, s: str):
-        return f"cast({s} as varchar(1024))"
+        # 4000 bytes is the VARCHAR2 limit (MAX_STRING_SIZE=STANDARD). A shorter length truncates silently.
+        return f"cast({s} as varchar2(4000))"
 
     def offset_limit(self, offset: Optional[int] = None, limit: Optional[int] = None):
         if offset:
@@ -183,6 +208,9 @@ class Dialect(BaseDialect, Mixin_Schema, Mixin_OptimizerHints):
             precision = int(m.group(1))
             return t_cls(precision=precision, rounds=self.ROUNDS_ON_PREC_LOSS)
 
+        if self.TYPE_CLASSES.get(type_repr) is Clob:
+            return Clob()
+
         return super().parse_type(table_path, col_name, type_repr, datetime_precision, numeric_precision, numeric_scale)
 
     def set_timezone_to_utc(self) -> str:
@@ -219,6 +247,7 @@ class Oracle(ThreadedDatabase):
         self._oracle = import_oracle()
         try:
             c = self._oracle.connect(**self.kwargs)
+            c.outputtypehandler = _fetch_lobs_as_str
             if SESSION_TIME_ZONE:
                 c.cursor().execute(f"ALTER SESSION SET TIME_ZONE = '{SESSION_TIME_ZONE}'")
             return c

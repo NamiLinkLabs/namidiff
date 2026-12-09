@@ -1,5 +1,4 @@
 import os
-import re
 from functools import cmp_to_key
 from numbers import Number
 import logging
@@ -17,7 +16,7 @@ from namidiff.sqeleton.abcs import ColType_UUID, NumericType, PrecisionType, Str
 from .info_tree import InfoTree
 from .utils import safezip
 from .thread_utils import ThreadedYielder
-from .table_segment import TableSegment, EmptyTableSegment
+from .table_segment import TableSegment, EmptyTableSegment, _is_concat_too_long_error
 
 from .diff_tables import TableDiffer
 
@@ -27,18 +26,6 @@ DEFAULT_BISECTION_THRESHOLD = 1024 * 16
 DEFAULT_BISECTION_FACTOR = 32
 
 logger = logging.getLogger("hashdiff_tables")
-
-# Patterns for concatenation-too-long errors from various databases
-_CONCAT_TOO_LONG_PATTERNS = [
-    re.compile(r"ORA-01489", re.IGNORECASE),  # Oracle: result of string concatenation is too long
-    re.compile(r"too long and would be truncated", re.IGNORECASE),  # Snowflake
-]
-
-
-def _is_concat_too_long_error(e: Exception) -> bool:
-    """Check if the exception is a concatenation-too-long error from the database."""
-    msg = str(e)
-    return any(p.search(msg) for p in _CONCAT_TOO_LONG_PATTERNS)
 
 
 def compare_element(a, b):
