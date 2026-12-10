@@ -1,0 +1,38 @@
+name: Presto test image
+
+# Builds the Presto 340 image that docker-compose.yml uses for the tests and pushes it to GHCR.
+# CI then pulls it, instead of every job downloading Presto (~1 GB) from Maven Central, which
+# rate-limits (HTTP 429). Runs when the Dockerfile changes on main, or by hand.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'dev/Dockerfile.prestosql.340'
+      - '.github/workflows/presto-image.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  IMAGE: ghcr.io/namilinklabs/namidiff-presto:340
+
+jobs:
+  build-and-push:
+    name: Build and push
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Log in to GHCR
+        run: echo "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build
+        run: |
+          docker build -f dev/Dockerfile.prestosql.340 \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            -t "$IMAGE" dev
+
+      - name: Push
+        run: docker push "$IMAGE"

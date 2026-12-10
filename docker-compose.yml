@@ -94,6 +94,9 @@ services:
     # prestodb.dbapi.connect(host="127.0.0.1", user="presto").cursor().execute('SELECT * FROM system.runtime.nodes')
     presto:
         container_name: dd-presto
+        # Published by .github/workflows/presto-image.yml. Compose pulls it, and builds from the Dockerfile
+        # below only if the pull fails. To try a change to the Dockerfile: docker compose build presto
+        image: ghcr.io/namilinklabs/namidiff-presto:340
         build:
             context: ./dev
             dockerfile: ./Dockerfile.prestosql.340
