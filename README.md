@@ -1,4 +1,4 @@
-![](reladiff_logo.svg)
+![namidiff](namidiff_logo.svg)
 
 &nbsp;
 <br/>
