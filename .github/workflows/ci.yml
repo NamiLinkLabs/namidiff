@@ -1,15 +1,10 @@
 name: CI-COVER-VERSIONS
 
+# Tests run only on pull requests that are ready for review: not on draft PRs, pushes, merges to main,
+# tags or releases. Marking a draft ready runs them; a newer commit cancels the run of the previous one.
 on:
-  push:
-    paths:
-      - '**.py'
-      - 'pyproject.toml'
-      - '.github/workflows/**'
-      - 'docker-compose.yml'
-      - '!dev/**'
-      - '!docs/**'
   pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
     paths:
       - '**.py'
       - 'pyproject.toml'
@@ -21,15 +16,20 @@ on:
 
   workflow_dispatch:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   unit_tests:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest]
+        # 3.12 is covered by CI-COVER-DATABASES (ci_full.yml), which runs the full tests on it
         python-version:
           - "3.11"
-          - "3.12"
           - "3.13"
           - "3.14"
 
