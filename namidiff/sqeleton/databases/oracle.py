@@ -58,9 +58,16 @@ def init_thick_mode(oracledb, lib_dir: Optional[str] = None):
         ) from e
 
 
-class Clob(StringType):
-    """CLOB/NCLOB. Values can be longer than the 4000-byte VARCHAR2 limit of SQL expressions, and STANDARD_HASH
-    rejects LOBs, so they are fetched whole (see Oracle.create_connection) and checksummed in Python."""
+# Longest VARCHAR2 in a SQL expression, in bytes, with MAX_STRING_SIZE=STANDARD (the default)
+MAX_SQL_STRING_BYTES = 4000
+
+
+class LongText(StringType):
+    """A string column whose values can be longer than MAX_SQL_STRING_BYTES in UTF-8: CLOB, NCLOB, NVARCHAR2 over
+    1333 chars (3 bytes per char in UTF-8), or VARCHAR2 over 4000 bytes (MAX_STRING_SIZE=EXTENDED).
+
+    Converting such a value to a VARCHAR2 fails (ORA-22835, ORA-01401) or truncates it, and STANDARD_HASH rejects LOBs,
+    so the values are fetched whole (see Oracle.create_connection) and checksummed in Python."""
 
     checksum_in_db = False
 
@@ -83,8 +90,8 @@ class Mixin_MD5(AbstractMixin_MD5):
 
 class Mixin_NormalizeValue(AbstractMixin_NormalizeValue):
     def normalize_text(self, value: str, coltype: StringType) -> str:
-        if isinstance(coltype, Clob):
-            return value  # to_string() would fail (ORA-22835) or truncate over 4000 bytes
+        if isinstance(coltype, LongText):
+            return value  # to_string() would fail (ORA-22835, ORA-01401) or truncate
         return self.to_string(value)
 
     def normalize_uuid(self, value: str, coltype: ColType_UUID) -> str:
@@ -139,8 +146,8 @@ class Dialect(BaseDialect, Mixin_Schema, Mixin_OptimizerHints):
         "NCHAR": Text,
         "NVARCHAR2": Text,
         "VARCHAR2": Text,
-        "CLOB": Clob,
-        "NCLOB": Clob,
+        "CLOB": LongText,
+        "NCLOB": LongText,
         "DATE": Timestamp,
     }
     ROUNDS_ON_PREC_LOSS = True
@@ -151,8 +158,8 @@ class Dialect(BaseDialect, Mixin_Schema, Mixin_OptimizerHints):
         return f'"{s}"'
 
     def to_string(self, s: str):
-        # 4000 bytes is the VARCHAR2 limit (MAX_STRING_SIZE=STANDARD). A shorter length truncates silently.
-        return f"cast({s} as varchar2(4000))"
+        # A shorter length truncates silently
+        return f"cast({s} as varchar2({MAX_SQL_STRING_BYTES}))"
 
     def offset_limit(self, offset: Optional[int] = None, limit: Optional[int] = None):
         if offset:
@@ -197,6 +204,8 @@ class Dialect(BaseDialect, Mixin_Schema, Mixin_OptimizerHints):
         datetime_precision: int = None,
         numeric_precision: int = None,
         numeric_scale: int = None,
+        data_length: int = None,
+        char_length: int = None,
     ) -> ColType:
         regexps = {
             r"TIMESTAMP\((\d)\) WITH LOCAL TIME ZONE": Timestamp,
@@ -208,8 +217,12 @@ class Dialect(BaseDialect, Mixin_Schema, Mixin_OptimizerHints):
             precision = int(m.group(1))
             return t_cls(precision=precision, rounds=self.ROUNDS_ON_PREC_LOSS)
 
-        if self.TYPE_CLASSES.get(type_repr) is Clob:
-            return Clob()
+        if self.TYPE_CLASSES.get(type_repr) is LongText:
+            return LongText()
+        # Most bytes a value can take in UTF-8: up to 3 per national (UTF-16) char, data_length for the others
+        max_utf8_bytes = (char_length or 0) * 3 if type_repr in ("NCHAR", "NVARCHAR2") else data_length or 0
+        if self.TYPE_CLASSES.get(type_repr) is Text and max_utf8_bytes > MAX_SQL_STRING_BYTES:
+            return LongText()
 
         return super().parse_type(table_path, col_name, type_repr, datetime_precision, numeric_precision, numeric_scale)
 
@@ -272,6 +285,6 @@ class Oracle(ThreadedDatabase):
         schema, name = self._normalize_table_path(path)
 
         return (
-            f"SELECT column_name, data_type, 6 as datetime_precision, data_precision as numeric_precision, data_scale as numeric_scale"
+            f"SELECT column_name, data_type, 6 as datetime_precision, data_precision as numeric_precision, data_scale as numeric_scale, data_length, char_length"
             f" FROM ALL_TAB_COLUMNS WHERE table_name = '{name}' AND owner = '{schema}'"
         )

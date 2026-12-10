@@ -119,6 +119,19 @@ class TestOracleLongValues(unittest.TestCase):
         t1, t2 = self._create(["c0", "c1"], "clob", "text", rows, rows)
         self._assert_checksums_match(t1, t2)
 
+    def test_nvarchar2(self):
+        "NVARCHAR2(2000) holds 2000 CJK chars, which are 6000 bytes in UTF-8: ORA-01401 when converted to VARCHAR2"
+        rows = [(i, f"{i}" + "中" * 1999) for i in range(N_ROWS)]
+        changed = (4, rows[4][1][:-1] + "文")
+        t1, t2 = self._create(["body"], "nvarchar2(2000)", "varchar(2000)", rows, rows[:4] + [changed] + rows[5:])
+
+        self._assert_one_row_differs(self._diff(t1, t2), 4, rows[4][1:], changed[1:])
+
+    def test_nvarchar2_checksum_matches_postgres(self):
+        rows = [(i, f"{i}" + "中" * 1999, "ünïcode") for i in range(N_ROWS)]
+        t1, t2 = self._create(["c0", "c1"], "nvarchar2(2000)", "varchar(2000)", rows, rows)
+        self._assert_checksums_match(t1, t2)
+
     def test_too_many_columns_for_md5_mode(self):
         "Even MD5-hashed, 250 columns are over 4000 bytes: that segment is checksummed in Python"
         cols = [f"c{i}" for i in range(250)]
