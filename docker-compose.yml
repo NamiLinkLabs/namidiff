@@ -120,6 +120,15 @@ services:
             - ./dev/trino-conf/etc:/etc/trino:ro
         networks:
             - local
+        # The image's own healthcheck allows ~40s (10s start period + 3 x 10s) before marking Trino unhealthy,
+        # which fails `docker compose up --wait` on CI runners that start all databases at once.
+        # Failures during start_period don't count, and the first success marks it healthy right away.
+        healthcheck:
+            test: ["CMD-SHELL", "/usr/lib/trino/bin/health-check"]
+            interval: 5s
+            timeout: 5s
+            start_period: 180s
+            retries: 3
 
 
 
