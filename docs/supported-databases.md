@@ -180,11 +180,32 @@ Python API users can also call `oracledb.init_oracle_client(lib_dir=...)` themse
 With `MAX_STRING_SIZE=STANDARD` (the default), a string expression in Oracle SQL is at most 4000 bytes, and `STANDARD_HASH` does not accept LOBs. namidiff still computes every checksum in the database, without extra grants:
 
 - **Rows over 4000 bytes** (many or wide `VARCHAR2` columns): the checksum fails with ORA-01489, and namidiff retries with each non-key column MD5-hashed separately, on both databases. With more than 100 columns, the column hashes are hashed again in groups of 100.
-- **Long strings**: `CLOB`, `NCLOB`, `NVARCHAR2` over 1333 characters (a character can take 3 bytes in UTF-8), and `VARCHAR2` over 4000 bytes (`MAX_STRING_SIZE=EXTENDED`). Both databases hash these in chunks of 1000 characters and then hash the chunk hashes. The number of chunks comes from the declared length, or for a `CLOB` from one `max(length(col))` query on the Oracle table at the start. Hashing in chunks costs roughly 10 µs per chunk per row on the Oracle side.
+- **Long strings**: `CLOB`, `NCLOB`, `NVARCHAR2` over 1333 characters (a character can take 3 bytes in UTF-8), and `VARCHAR2` over 4000 bytes (`MAX_STRING_SIZE=EXTENDED`). Both databases hash these in chunks of 1000 characters and then hash the chunk hashes. The number of chunks comes from the declared length, or for a `CLOB` from one `max(length(col))` query on the Oracle table at the start. See the benchmark below for the cost.
 
 Oracle counts characters in a `CLOB` as UTF-16 code units, so a character outside the Basic Multilingual Plane (e.g. an emoji) counts as 2, while other databases count it as 1. A `CLOB` value longer than 1000 characters that contains one therefore hashes differently on the two sides. namidiff then bisects that segment and compares its rows, as for any other difference, so the result is still correct, but more rows are compared.
 
 `BLOB`, `LONG` and `RAW` columns are not supported.
+
+#### Benchmark
+
+Time of one checksum query (`TableSegment.count_and_checksum()`) on the Oracle side, 100,000 rows, one text column next to an integer key. "First" is the first run, with the data not yet in Oracle's buffer cache; "warm" is the best of the next three.
+
+| Column | Values | Hashing | First | Warm |
+|---|---|---|---|---|
+| `VARCHAR2(4000)` | 4000 chars | MD5 retry (row over 4000 bytes) | 18.4 s (184 µs/row) | 1.6 s (16 µs/row) |
+| `CLOB` | 100 chars | 1 chunk | 0.33 s (3 µs/row) | 0.32 s (3 µs/row) |
+| `CLOB` | 10,000 chars | 10 chunks | 12.9 s (129 µs/row) | 12.0 s (120 µs/row) |
+| `CLOB` | 100 chars, longest 10,000 | 10 chunks | 1.05 s (11 µs/row) | 1.03 s (10 µs/row) |
+| `CLOB` | 10,000 chars, half NULL | 10 chunks | 6.2 s (62 µs/row) | 6.1 s (61 µs/row) |
+
+So a chunk costs about 12 µs when it holds text, and about 1 µs when the value is shorter than the chunk count allows. NULL values cost nothing. namidiff checksums several segments in parallel, so the wall time of a diff is lower than the sum.
+
+Measured on 2026-12-10, namidiff 0.7.3, Oracle Database 23ai Free (`gvenzl/oracle-free:slim-faststart`, docker-compose service `oracle`) on an Apple M4 Pro laptop. A production server reading from disk over the network will differ. To rerun, and update this table:
+
+```sh
+docker compose up -d oracle
+ORACLE_URI=oracle://<user>:<password>@localhost/<database> uv run python dev/benchmark_oracle_long_strings.py 100000
+```
 
 #### Looking for a database not on the list?
 If a database is not on the list, we'd still love to support it. [Please open an issue](https://github.com/NamiLinkLabs/namidiff/issues) to discuss it, or vote on existing requests to push them up our todo list.
