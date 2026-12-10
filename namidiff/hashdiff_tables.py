@@ -1,4 +1,5 @@
 import os
+import re
 from functools import cmp_to_key
 from numbers import Number
 import logging
@@ -16,7 +17,8 @@ from namidiff.sqeleton.abcs import ColType_UUID, NumericType, PrecisionType, Str
 from .info_tree import InfoTree
 from .utils import safezip
 from .thread_utils import ThreadedYielder
-from .table_segment import TableSegment, EmptyTableSegment, _is_concat_too_long_error
+from .table_segment import TableSegment, EmptyTableSegment
+from namidiff.sqeleton.queries.extras import HASH_CHUNK_CHARS
 
 from .diff_tables import TableDiffer
 
@@ -26,6 +28,18 @@ DEFAULT_BISECTION_THRESHOLD = 1024 * 16
 DEFAULT_BISECTION_FACTOR = 32
 
 logger = logging.getLogger("hashdiff_tables")
+
+# Patterns for concatenation-too-long errors from various databases
+_CONCAT_TOO_LONG_PATTERNS = [
+    re.compile(r"ORA-01489", re.IGNORECASE),  # Oracle: result of string concatenation is too long
+    re.compile(r"too long and would be truncated", re.IGNORECASE),  # Snowflake
+]
+
+
+def _is_concat_too_long_error(e: Exception) -> bool:
+    """Check if the exception is a concatenation-too-long error from the database."""
+    msg = str(e)
+    return any(p.search(msg) for p in _CONCAT_TOO_LONG_PATTERNS)
 
 
 def compare_element(a, b):
@@ -160,6 +174,33 @@ class HashDiffer(TableDiffer):
                         f"[{t.database.name}] Column '{c}' of type '{ctype}' has no compatibility handling. "
                         "If encoding/formatting differs between databases, it may result in false positives."
                     )
+
+    def _diff_tables_root(self, table1: TableSegment, table2: TableSegment, info_tree: InfoTree, ti: ThreadedYielder):
+        table1, table2 = self._with_chunked_columns(table1, table2)
+        return super()._diff_tables_root(table1, table2, info_tree, ti)
+
+    def _with_chunked_columns(self, table1: TableSegment, table2: TableSegment) -> Tuple[TableSegment, TableSegment]:
+        """Hash long strings (e.g. Oracle CLOBs) in chunks, in SQL. Both sides must use the same number of chunks:
+        enough for the declared length of the column, or else for its longest value."""
+        if isinstance(table1, EmptyTableSegment) or isinstance(table2, EmptyTableSegment):
+            return table1, table2  # Only counted, not checksummed
+
+        n_keys = len(table1.key_columns)
+        chunked1, chunked2 = {}, {}
+        for c1, c2 in safezip(table1.relevant_columns[n_keys:], table2.relevant_columns[n_keys:]):
+            long_sides = [(t, c) for t, c in ((table1, c1), (table2, c2)) if t._schema[c].hash_in_chunks]
+            if not long_sides:
+                continue
+            max_chars = [t._schema[c].max_chars for t, c in long_sides]
+            if None in max_chars:  # No declared limit (CLOB): ask the database
+                max_chars = [t.query_max_length(c) for t, c in long_sides]
+            chunks = max(1, -(-max(m or 0 for m in max_chars) // HASH_CHUNK_CHARS))
+            logger.info(f"Hashing column '{c1}' in {chunks} chunks of {HASH_CHUNK_CHARS} characters")
+            chunked1[c1] = chunked2[c2] = chunks
+
+        if not chunked1:
+            return table1, table2
+        return table1.new(_chunked_columns=chunked1), table2.new(_chunked_columns=chunked2)
 
     def _diff_segments(
         self,

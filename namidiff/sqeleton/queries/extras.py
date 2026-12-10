@@ -4,6 +4,7 @@ from typing import Callable, Sequence
 from runtype import dataclass
 
 from ..abcs.database_types import ColType, Native_UUID
+from ..utils import join_iter
 
 from .compiler import Compiler, md
 from .ast_classes import Expr, ExprNode, Concat, Code, LazyOps
@@ -38,6 +39,39 @@ class Md5AsString(ExprNode):
     """MD5-hash the expression and return as a normalized string. Used to avoid concatenation length errors."""
     expr: ExprNode
     type = str
+
+
+# Characters per chunk in ChunkedMd5AsString. Oracle counts a CLOB in UTF-16 code units, which take at most
+# 3 bytes each in UTF-8, so a chunk is at most 3000 bytes: under the 4000-byte VARCHAR2 limit.
+HASH_CHUNK_CHARS = 1000
+# Hashes combined per MD5 when combining many of them (each up to 19 digits + separator)
+HASH_GROUP_SIZE = 100
+
+
+@dataclass
+class ChunkedMd5AsString(ExprNode):
+    """MD5-hash a long string in SQL, in chunks of HASH_CHUNK_CHARS characters, then hash the chunk hashes.
+
+    For values longer than the database can hash in one expression (Oracle: 4000 bytes, and no LOBs).
+    Both sides of a diff must use the same number of chunks. A last one-character chunk past them makes
+    a longer value hash differently.
+    """
+
+    expr: ExprNode
+    chunks: int
+    type = str
+
+
+def combine_hashes(dialect, items: Sequence[str]) -> str:
+    "SQL: hash a list of hash strings into one, HASH_GROUP_SIZE at a time, so that no concatenation gets too long"
+    while True:
+        groups = [items[i : i + HASH_GROUP_SIZE] for i in range(0, len(items), HASH_GROUP_SIZE)]
+        items = [
+            dialect.to_string(dialect.md5_as_int(dialect.concat(list(join_iter("'|'", g))) if len(g) > 1 else g[0]))
+            for g in groups
+        ]
+        if len(items) == 1:
+            return items[0]
 
 
 @dataclass
@@ -91,6 +125,21 @@ class Compiler(Compiler):
         return c.dialect.to_string(c.dialect.md5_as_int(coalesced))
 
     @md
+    def compile_node(c: Compiler, n: ChunkedMd5AsString) -> str:
+        d = c.dialect
+        value = c.compile(n.expr)
+
+        def chunk_hash(start, length):
+            # '#' prefix: Oracle returns NULL for an empty substr, other databases ''
+            piece = d.to_string(f"substr({value}, {start}, {length})")
+            return d.to_string(d.md5_as_int(d.concat(["'#'", piece])))
+
+        size = HASH_CHUNK_CHARS
+        items = [chunk_hash(1 + i * size, size) for i in range(n.chunks)] + [chunk_hash(1 + n.chunks * size, 1)]
+        # Not coalesce(value, '<null>'): Oracle can't mix a CLOB or NVARCHAR2 with a VARCHAR2 there
+        return f"CASE WHEN {value} IS NULL THEN '<null>' ELSE {combine_hashes(d, items)} END"
+
+    @md
     def compile_node(c: Compiler, n: Checksum) -> str:
         if len(n.exprs) > 1:
             compiled = []
@@ -98,7 +147,7 @@ class Compiler(Compiler):
                 compiled_expr = c.compile(expr)
                 # NormalizeAsString and Md5AsString already guarantee non-NULL string output,
                 # so skip the redundant coalesce wrapper for them.
-                if isinstance(expr, (NormalizeAsString, Md5AsString)):
+                if isinstance(expr, (NormalizeAsString, Md5AsString, ChunkedMd5AsString)):
                     compiled.append(Code(compiled_expr))
                 else:
                     compiled.append(Code(f"coalesce({compiled_expr}, '<null>')"))

@@ -177,12 +177,14 @@ Python API users can also call `oracledb.init_oracle_client(lib_dir=...)` themse
 
 ### Oracle: long rows and CLOBs
 
-With `MAX_STRING_SIZE=STANDARD` (the default), a string expression in Oracle SQL is at most 4000 bytes, and `STANDARD_HASH` does not accept LOBs. namidiff handles both without extra grants:
+With `MAX_STRING_SIZE=STANDARD` (the default), a string expression in Oracle SQL is at most 4000 bytes, and `STANDARD_HASH` does not accept LOBs. namidiff still computes every checksum in the database, without extra grants:
 
-- **Rows over 4000 bytes** (many or wide `VARCHAR2` columns): the checksum fails with ORA-01489, and namidiff retries with each non-key column MD5-hashed separately, on both databases. If a row is still too long (a few hundred columns), that segment is checksummed in Python.
-- **`CLOB` and `NCLOB` columns, and other columns that can hold more than 4000 bytes of UTF-8**: `NVARCHAR2` over 1333 characters (a character can take 3 bytes in UTF-8), and `VARCHAR2` over 4000 bytes on `MAX_STRING_SIZE=EXTENDED` databases. Segments that include one are always checksummed in Python, from the full values. This downloads the rows of each checksummed segment from Oracle, so diffing a large table with a CLOB column is slower than diffing one without, and moves more data. Exclude the column (leave it out of `--columns`) if you don't need to compare it.
+- **Rows over 4000 bytes** (many or wide `VARCHAR2` columns): the checksum fails with ORA-01489, and namidiff retries with each non-key column MD5-hashed separately, on both databases. With more than 100 columns, the column hashes are hashed again in groups of 100.
+- **Long strings**: `CLOB`, `NCLOB`, `NVARCHAR2` over 1333 characters (a character can take 3 bytes in UTF-8), and `VARCHAR2` over 4000 bytes (`MAX_STRING_SIZE=EXTENDED`). Both databases hash these in chunks of 1000 characters and then hash the chunk hashes. The number of chunks comes from the declared length, or for a `CLOB` from one `max(length(col))` query on the Oracle table at the start. Hashing in chunks costs roughly 10 µs per chunk per row on the Oracle side.
 
-The checksum is the same as the other database computes in SQL: the MD5 of the same UTF-8 string. `BLOB`, `LONG` and `RAW` columns are not supported.
+Oracle counts characters in a `CLOB` as UTF-16 code units, so a character outside the Basic Multilingual Plane (e.g. an emoji) counts as 2, while other databases count it as 1. A `CLOB` value longer than 1000 characters that contains one therefore hashes differently on the two sides. namidiff then bisects that segment and compares its rows, as for any other difference, so the result is still correct, but more rows are compared.
+
+`BLOB`, `LONG` and `RAW` columns are not supported.
 
 #### Looking for a database not on the list?
 If a database is not on the list, we'd still love to support it. [Please open an issue](https://github.com/NamiLinkLabs/namidiff/issues) to discuss it, or vote on existing requests to push them up our todo list.

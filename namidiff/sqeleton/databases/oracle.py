@@ -1,4 +1,7 @@
+from dataclasses import field
 from typing import Dict, List, Optional
+
+from runtype import dataclass
 
 from ..queries.compiler import CompiledCode
 from ..utils import match_regexps
@@ -62,14 +65,17 @@ def init_thick_mode(oracledb, lib_dir: Optional[str] = None):
 MAX_SQL_STRING_BYTES = 4000
 
 
+@dataclass
 class LongText(StringType):
     """A string column whose values can be longer than MAX_SQL_STRING_BYTES in UTF-8: CLOB, NCLOB, NVARCHAR2 over
     1333 chars (3 bytes per char in UTF-8), or VARCHAR2 over 4000 bytes (MAX_STRING_SIZE=EXTENDED).
 
     Converting such a value to a VARCHAR2 fails (ORA-22835, ORA-01401) or truncates it, and STANDARD_HASH rejects LOBs,
-    so the values are fetched whole (see Oracle.create_connection) and checksummed in Python."""
+    so it is hashed in chunks (ChunkedMd5AsString), and fetched whole (see Oracle.create_connection)."""
 
-    checksum_in_db = False
+    hash_in_chunks = True
+    # Most characters a value can have: the declared length, or None (CLOB, NCLOB)
+    max_chars: Optional[int] = field(default=None, kw_only=True)
 
 
 def _fetch_lobs_as_str(cursor, metadata):
@@ -222,7 +228,7 @@ class Dialect(BaseDialect, Mixin_Schema, Mixin_OptimizerHints):
         # Most bytes a value can take in UTF-8: up to 3 per national (UTF-16) char, data_length for the others
         max_utf8_bytes = (char_length or 0) * 3 if type_repr in ("NCHAR", "NVARCHAR2") else data_length or 0
         if self.TYPE_CLASSES.get(type_repr) is Text and max_utf8_bytes > MAX_SQL_STRING_BYTES:
-            return LongText()
+            return LongText(max_chars=char_length or data_length)
 
         return super().parse_type(table_path, col_name, type_repr, datetime_precision, numeric_precision, numeric_scale)
 

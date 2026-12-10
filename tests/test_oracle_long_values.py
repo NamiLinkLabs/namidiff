@@ -93,31 +93,53 @@ class TestOracleLongValues(unittest.TestCase):
         self._assert_one_row_differs(self._diff(t1, t2), 5, rows[5][1:], changed[1:])
 
     def _assert_checksums_match(self, t1, t2, modes=("plain", "md5")):
-        t1, t2 = t1.with_schema(), t2.with_schema()
+        "The checksum Oracle computes in SQL equals the one PostgreSQL computes (same string, same MD5)"
+        t1, t2 = self.differ._with_chunked_columns(t1.with_schema(), t2.with_schema())
         for mode in modes:
             with self.subTest(mode=mode):
                 a, b = (t1, t2) if mode == "plain" else (t1.with_md5_text_columns(), t2.with_md5_text_columns())
                 self.assertEqual(a.count_and_checksum(), b.count_and_checksum())
 
+    def _assert_no_download(self, t1, t2):
+        "Identical tables: the checksums match at the top, so no row is downloaded"
+        self.assertEqual(self._diff(t1, t2), [])
+        self.assertEqual(self.differ.stats.get("rows_downloaded", 0), 0)
+
     def test_checksum_matches_postgres(self):
-        "The Oracle checksum of long values equals the PostgreSQL one (same string, same MD5)"
         # Under 4000 bytes per row (3000 bytes of 'é'), so that the plain checksum also runs in SQL
         rows = [(i, "é" * 1500 + str(i), "lorem ipsum " * 70) for i in range(N_ROWS)]
         t1, t2 = self._create(["c0", "c1"], "varchar2(4000)", "varchar(4000)", rows, rows)
         self._assert_checksums_match(t1, t2)
 
-    def test_wide_row_checksum_matches_postgres(self):
-        "Rows over 4000 bytes: the MD5-mode checksum (HashDiffer's retry) equals the PostgreSQL one"
+    def test_wide_row_no_download(self):
+        "Rows over 4000 bytes: HashDiffer retries in MD5 mode, which matches PostgreSQL"
         cols = [f"c{i}" for i in range(5)]
         rows = [(i, *["é" * 499 + str(i) for _ in cols]) for i in range(N_ROWS)]  # 5 x 1000 bytes
         t1, t2 = self._create(cols, "varchar2(1000)", "varchar(1000)", rows, rows)
         self._assert_checksums_match(t1, t2, modes=("md5",))
+        self._assert_no_download(t1, t2)
 
-    def test_clob_checksum_matches_postgres(self):
-        "CLOBs are checksummed in Python, with the same result as PostgreSQL computes in SQL"
+    def test_clob_no_download(self):
+        "CLOBs are hashed in chunks in SQL, with the same result as PostgreSQL"
         rows = [(i, "é" * 2500 + "lorem ipsum " * 400 * i, None if i == 3 else "x") for i in range(N_ROWS)]
         t1, t2 = self._create(["c0", "c1"], "clob", "text", rows, rows)
         self._assert_checksums_match(t1, t2)
+        self._assert_no_download(t1, t2)
+
+    def test_clob_longer_on_other_side(self):
+        "Chunks cover the longest Oracle value; a longer value on the other side must still differ"
+        rows = [(i, "x" * 1500) for i in range(N_ROWS)]
+        changed = (4, "x" * 2500)
+        t1, t2 = self._create(["body"], "clob", "text", rows, rows[:4] + [changed] + rows[5:])
+
+        self._assert_one_row_differs(self._diff(t1, t2), 4, rows[4][1:], changed[1:])
+
+    def test_clob_with_emoji(self):
+        """Oracle counts an emoji in a CLOB as 2 characters (UTF-16), PostgreSQL as 1, so the chunks of such
+        values differ and so do the checksums. The rows still compare equal once downloaded."""
+        rows = [(i, "😀" * 600 + "x" * 1000) for i in range(N_ROWS)]
+        t1, t2 = self._create(["body"], "clob", "text", rows, rows)
+        self.assertEqual(self._diff(t1, t2), [])
 
     def test_nvarchar2(self):
         "NVARCHAR2(2000) holds 2000 CJK chars, which are 6000 bytes in UTF-8: ORA-01401 when converted to VARCHAR2"
@@ -127,17 +149,16 @@ class TestOracleLongValues(unittest.TestCase):
 
         self._assert_one_row_differs(self._diff(t1, t2), 4, rows[4][1:], changed[1:])
 
-    def test_nvarchar2_checksum_matches_postgres(self):
+    def test_nvarchar2_no_download(self):
         rows = [(i, f"{i}" + "中" * 1999, "ünïcode") for i in range(N_ROWS)]
         t1, t2 = self._create(["c0", "c1"], "nvarchar2(2000)", "varchar(2000)", rows, rows)
         self._assert_checksums_match(t1, t2)
+        self._assert_no_download(t1, t2)
 
-    def test_too_many_columns_for_md5_mode(self):
-        "Even MD5-hashed, 250 columns are over 4000 bytes: that segment is checksummed in Python"
+    def test_many_columns_no_download(self):
+        "Even MD5-hashed, 250 columns are over 4000 bytes: MD5 mode hashes them in groups"
         cols = [f"c{i}" for i in range(250)]
         rows = [(i, *[f"value {c} {i}" for c in range(250)]) for i in range(N_ROWS)]
         t1, t2 = self._create(cols, "varchar2(30)", "varchar(30)", rows, rows)
-
-        with self.assertLogs("table_segment", "WARNING") as logs:
-            self._assert_checksums_match(t1, t2, modes=("md5",))
-        self.assertIn("Checksumming in Python", logs.output[0])
+        self._assert_checksums_match(t1, t2, modes=("md5",))
+        self._assert_no_download(t1, t2)
