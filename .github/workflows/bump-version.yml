@@ -4,8 +4,8 @@ name: Bump version and release
 # Bumps the version in pyproject.toml, commits, tags `vX.Y.Z`, pushes both,
 # then runs the Release workflow for that tag.
 #
-# The Release workflow is invoked via workflow_call here because tags pushed
-# with GITHUB_TOKEN do not trigger `on: push` workflows.
+# This is the only way to start the Release workflow (workflow_call): it has no
+# tag trigger, so the tag pushed here doesn't start a second release.
 
 on:
   workflow_dispatch:
@@ -88,9 +88,6 @@ jobs:
     uses: ./.github/workflows/release.yml
     with:
       tag: ${{ needs.bump.outputs.tag }}
-      # patch/minor test only 3.12; major/explicit test 3.11-3.14
-      full_matrix: ${{ inputs.bump == 'major' || inputs.bump == 'explicit' }}
-    secrets: inherit   # passed on to the test matrix
     permissions:
       contents: write
       id-token: write

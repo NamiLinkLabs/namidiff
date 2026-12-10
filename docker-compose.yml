@@ -94,6 +94,9 @@ services:
     # prestodb.dbapi.connect(host="127.0.0.1", user="presto").cursor().execute('SELECT * FROM system.runtime.nodes')
     presto:
         container_name: dd-presto
+        # Published by .github/workflows/presto-image.yml. Compose pulls it, and builds from the Dockerfile
+        # below only if the pull fails. To try a change to the Dockerfile: docker compose build presto
+        image: ghcr.io/namilinklabs/namidiff-presto:340
         build:
             context: ./dev
             dockerfile: ./Dockerfile.prestosql.340
@@ -120,6 +123,15 @@ services:
             - ./dev/trino-conf/etc:/etc/trino:ro
         networks:
             - local
+        # The image's own healthcheck allows ~40s (10s start period + 3 x 10s) before marking Trino unhealthy,
+        # which fails `docker compose up --wait` on CI runners that start all databases at once.
+        # Failures during start_period don't count, and the first success marks it healthy right away.
+        healthcheck:
+            test: ["CMD-SHELL", "/usr/lib/trino/bin/health-check"]
+            interval: 5s
+            timeout: 5s
+            start_period: 180s
+            retries: 3
 
 
 

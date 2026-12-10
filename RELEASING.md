@@ -24,25 +24,22 @@ from the installed package metadata at import time.
 
 | File                                   | Trigger                          | Purpose                                                              |
 |----------------------------------------|----------------------------------|----------------------------------------------------------------------|
+| `.github/workflows/ci_full.yml`        | PRs ready for review             | CI-COVER-DATABASES: full tests against the docker-compose database stack, Python 3.12. |
+| `.github/workflows/ci.yml`             | PRs ready for review             | CI-COVER-VERSIONS: reduced cross-database tests, Python 3.11, 3.13, 3.14. |
 | `.github/workflows/package.yml`        | push to `main`, PRs            | Builds sdist + wheel, validates metadata, installs the wheel and runs `namidiff --version`. |
-| `.github/workflows/release.yml`        | push of tag `v*`, or called by bump-version | Runs the `ci_full.yml` tests, verifies tag == `pyproject.toml` version, builds, publishes to PyPI, creates a GitHub Release with the artifacts and auto-generated notes. |
+| `.github/workflows/release.yml`        | called by bump-version, or manual with a tag | Verifies tag == `pyproject.toml` version, builds, publishes to PyPI, creates a GitHub Release with the artifacts and auto-generated notes. |
 | `.github/workflows/bump-version.yml`   | manual (Actions tab)             | Bumps the version with uv, commits to `main`, creates the tag, then runs the release workflow. |
 
-Every release runs `ci_full.yml` (against the docker-compose database stack)
-first: the `test` job in `release.yml` calls `ci_full.yml`, and `build` has
-`needs: test`. A red test run blocks publishing; nothing is built, uploaded to
-PyPI or released on GitHub.
+**Tests run once, on the pull request.** Every change reaches `main` through a
+PR, and the tests run when the PR is opened or marked ready for review, and
+on each later commit. They don't run on draft PRs, on pushes to branches, on
+the merge to `main`, on tags or in a release. Push freely to a draft PR, mark
+it ready when you want CI, and merge only when it is green. A newer commit
+cancels the run still in progress for the previous one.
 
-Python versions tested before a release:
-
-| Release                                  | Python        |
-|------------------------------------------|---------------|
-| bump `patch` / `minor`                   | 3.12 only     |
-| bump `major` / `explicit`, or a hand-pushed tag | 3.11–3.14 |
-
-PRs run `ci_full.yml` on 3.12 and `ci.yml` (reduced cross-database tests) on
-3.11–3.14. To run the full matrix by hand: **Actions → CI-COVER-DATABASES →
-Run workflow**, tick `full_matrix`.
+A release doesn't re-run the tests: the version commit only changes the
+version. To test every supported Python version by hand: **Actions →
+CI-COVER-DATABASES → Run workflow**, tick `full_matrix`.
 
 ---
 
@@ -141,7 +138,7 @@ The workflow will:
 1. Run `uv version --bump <bump>` on `main`.
 2. Commit `pyproject.toml` and `uv.lock` as `Release vX.Y.Z`.
 3. Create annotated tag `vX.Y.Z` and push both.
-4. Invoke the release workflow for that tag (tests → build → publish → GitHub Release).
+4. Invoke the release workflow for that tag (build → publish → GitHub Release).
 
 If you configured required reviewers on the `pypi` environment, approve the
 **Publish to PyPI** job when it pauses.
@@ -167,7 +164,8 @@ git push origin main
 git push origin "v${VERSION}"
 ```
 
-Pushing the tag triggers `release.yml`. Nothing else is needed.
+Pushing the tag doesn't start a release. Run it for the tag: **Actions →
+Release → Run workflow**, enter `vX.Y.Z` (or `gh workflow run release.yml -f tag=vX.Y.Z`).
 
 If you do not have uv installed, edit the `version = "..."` line in
 `pyproject.toml` by hand. The tag must equal that value with a `v` prefix.
@@ -187,10 +185,7 @@ pre-releases unless the user passes `--pre` or pins the exact version.
 ## What a release run does
 
 ```
-tag vX.Y.Z pushed (or called by bump-version)
-   │
-   ▼
-test ──────────── ci_full.yml, Python 3.12 (patch/minor) or 3.11–3.14   (any failure stops the release)
+called by bump-version with tag vX.Y.Z (or run by hand with a tag)
    │
    ▼
 build ─────────── checkout tag
@@ -258,8 +253,8 @@ PyPI never accepts the same version twice, even after deletion. Bump to a new ve
 **Bump workflow fails on `git push origin main`**
 Branch protection is blocking the bot. See *4. Deploy key for the bump workflow* above, or use Option B.
 
-**Release job never appears after pushing a tag from the bump workflow**
-This should not happen because `bump-version.yml` calls `release.yml` directly instead of relying on the tag push event. Tags pushed with `GITHUB_TOKEN` do not fire `on: push` workflows by design. If you ever restructure this, keep the `workflow_call` link.
+**Release doesn't start after pushing a tag**
+By design: `release.yml` has no tag trigger, so that the tag pushed by `bump-version.yml` doesn't start a second release next to the one it calls. For a hand-pushed tag, run **Actions → Release → Run workflow** with the tag.
 
 **Need to re-run only the publish step**
 Actions → the failed run → **Re-run failed jobs**. The `dist` artifact from the build job is reused.
@@ -328,6 +323,6 @@ GitHub transfer + rename, do the following.
 - [ ] Workflow permissions set to read and write
 - [ ] Deploy key added, `RELEASE_DEPLOY_KEY` secret set, "Deploy keys" in ruleset bypass list
 - [ ] `main` contains everything you want shipped
-- [ ] Run **Bump version and release** (or push a `vX.Y.Z` tag manually)
+- [ ] Run **Bump version and release** (or push a `vX.Y.Z` tag and run **Release** for it)
 - [ ] Approve the `pypi` environment if reviewers are configured
 - [ ] `pip install namidiff==X.Y.Z && namidiff --version`
