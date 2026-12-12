@@ -73,11 +73,11 @@ If the repository is ever moved or renamed again, update **Owner** / **Repositor
 ### 2. GitHub environment `pypi`
 
 1. Repo → **Settings → Environments → New environment** → name it `pypi`.
-2. Optional but recommended: add **Required reviewers** (yourself). Every publish
-   will then pause and wait for approval in the Actions UI before uploading.
-3. Optional: under **Deployment branches and tags**, restrict to tags matching `v*`
-   and the `main` branch. A release started by `bump-version.yml` runs on `main`
-   (it is a `workflow_call` from a manual run), so a `v*`-only rule blocks it.
+2. Add **Required reviewers** (yourself) and untick **Allow administrators to bypass
+   configured protection rules**. Every publish then waits for approval in the Actions UI.
+3. Under **Deployment branches and tags**, allow only the `main` branch. Without this,
+   an edited `release.yml` on any branch could publish to PyPI. Releases always run
+   on `main`; the tag is an input.
 
 The environment name must match the one entered on PyPI exactly.
 
@@ -103,7 +103,11 @@ it at the org level first.
 version commit directly to `main`, and the built-in `GITHUB_TOKEN` cannot
 bypass that rule (you get `GH013: Changes must be made through a pull request`).
 The workflow therefore checks out with a deploy key that is listed as a bypass
-actor. Set it up once:
+actor. The key is stored in the `release` environment, never as a repository
+secret: a workflow on any branch can read repository secrets.
+
+Create the `release` environment with the same protection as `pypi` (step 2):
+required reviewer, no administrator bypass, `main` only. Then set up the key once:
 
 ```bash
 ssh-keygen -t ed25519 -C namidiff-release-bot -f ~/namidiff-release -N ""
@@ -111,7 +115,7 @@ ssh-keygen -t ed25519 -C namidiff-release-bot -f ~/namidiff-release -N ""
 
 1. Repo → **Settings → Deploy keys → Add deploy key**: paste
    `~/namidiff-release.pub`, tick **Allow write access**.
-2. Repo → **Settings → Secrets and variables → Actions → New repository secret**:
+2. Repo → **Settings → Environments → release → Add environment secret**:
    name `RELEASE_DEPLOY_KEY`, value = full contents of `~/namidiff-release`
    (the private key, including the BEGIN/END lines).
 3. Repo → **Settings → Rules → Rulesets** → edit the `main` ruleset →
@@ -131,7 +135,7 @@ repeat the steps with a new key and remove the old deploy key.
 2. Go to **Actions → Bump version and release → Run workflow**.
 3. Pick a bump: `patch`, `minor`, `major`, or `explicit` (then fill
    in the **version** field, e.g. `0.7.0`).
-4. Click **Run workflow**.
+4. Click **Run workflow**, then approve the `release` environment when the run pauses.
 
 The workflow will:
 
@@ -140,8 +144,7 @@ The workflow will:
 3. Create annotated tag `vX.Y.Z` and push both.
 4. Invoke the release workflow for that tag (build → publish → GitHub Release).
 
-If you configured required reviewers on the `pypi` environment, approve the
-**Publish to PyPI** job when it pauses.
+Approve the **Publish to PyPI** job (`pypi` environment) when it pauses.
 
 ### Option B: from your machine
 
@@ -319,10 +322,10 @@ GitHub transfer + rename, do the following.
 ## Checklist for a first release
 
 - [ ] Trusted publisher added on PyPI (pending publisher for `namidiff`)
-- [ ] GitHub environment `pypi` exists
+- [ ] GitHub environments `pypi` and `release` exist: required reviewer, `main` only, no admin bypass
 - [ ] Workflow permissions set to read and write
-- [ ] Deploy key added, `RELEASE_DEPLOY_KEY` secret set, "Deploy keys" in ruleset bypass list
+- [ ] Deploy key added, `RELEASE_DEPLOY_KEY` set in the `release` environment (not as a repository secret), "Deploy keys" in ruleset bypass list
 - [ ] `main` contains everything you want shipped
 - [ ] Run **Bump version and release** (or push a `vX.Y.Z` tag and run **Release** for it)
-- [ ] Approve the `pypi` environment if reviewers are configured
+- [ ] Approve the `release` and `pypi` environments
 - [ ] `pip install namidiff==X.Y.Z && namidiff --version`
